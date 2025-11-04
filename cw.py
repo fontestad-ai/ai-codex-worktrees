@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -18,10 +19,11 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, TextIO
+from typing import Any, Dict, List, Optional, Sequence, TextIO, Tuple
 
 
 DEFAULT_BASE_DIR = Path(
@@ -333,6 +335,303 @@ def _record_usage(context: RepoContext, name: str) -> None:
     entry["count"] = int(entry.get("count", 0)) + 1
     data[name] = entry
     _save_usage(context.bucket, data)
+
+
+UNFINISHED_CACHE_VERSION = 1
+
+
+def _unfinished_cache_path(bucket: Path) -> Path:
+    return bucket / ".cw-unfinished-cache.json"
+
+
+def _load_unfinished_cache(bucket: Path) -> Dict[str, Any]:
+    cache_path = _unfinished_cache_path(bucket)
+    if not cache_path.exists():
+        return {"version": UNFINISHED_CACHE_VERSION, "entries": {}}
+    try:
+        data = json.loads(cache_path.read_text())
+    except json.JSONDecodeError:
+        return {"version": UNFINISHED_CACHE_VERSION, "entries": {}}
+    if data.get("version") != UNFINISHED_CACHE_VERSION:
+        return {"version": UNFINISHED_CACHE_VERSION, "entries": {}}
+    entries = data.get("entries")
+    if not isinstance(entries, dict):
+        entries = {}
+    return {"version": UNFINISHED_CACHE_VERSION, "entries": entries}
+
+
+def _save_unfinished_cache(bucket: Path, cache: Dict[str, Any]) -> None:
+    cache_path = _unfinished_cache_path(bucket)
+    cache_path.write_text(json.dumps(cache, indent=2))
+
+
+def _parse_status_header(header: str) -> Tuple[str, Optional[str], int, int]:
+    if not header.startswith("##"):
+        return "", None, 0, 0
+    remainder = header[3:]
+    branch_part, sep, meta_part = remainder.partition(" [")
+    meta = meta_part.rstrip("]") if sep else ""
+    upstream = None
+    branch = branch_part
+    if "..." in branch_part:
+        branch, upstream_part = branch_part.split("...", 1)
+        upstream = upstream_part.strip() or None
+    ahead = 0
+    behind = 0
+    if meta:
+        for chunk in meta.split(","):
+            chunk = chunk.strip()
+            if chunk.startswith("ahead "):
+                try:
+                    ahead = int(chunk.split(" ", 1)[1])
+                except (IndexError, ValueError):
+                    continue
+            elif chunk.startswith("behind "):
+                try:
+                    behind = int(chunk.split(" ", 1)[1])
+                except (IndexError, ValueError):
+                    continue
+    return branch.strip(), upstream, ahead, behind
+
+
+def _status_snapshot(path: Path) -> Dict[str, Any]:
+    result = subprocess.run(
+        ["git", "-C", str(path), "status", "-sb", "-z"],
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        message = result.stderr.strip() or result.stdout.strip() or "git status failed"
+        raise CwError(message)
+    tokens = [token for token in result.stdout.split("\0") if token]
+    header = ""
+    paths: List[str] = []
+    for token in tokens:
+        if token.startswith("##"):
+            header = token
+            continue
+        if len(token) <= 3:
+            continue
+        rel = token[3:]
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1]
+        rel = rel.rstrip()
+        if rel:
+            paths.append(rel)
+    _, upstream, ahead, behind = _parse_status_header(header)
+    return {
+        "raw": result.stdout,
+        "paths": paths,
+        "dirty": bool(paths),
+        "ahead": ahead,
+        "behind": behind,
+        "upstream": upstream,
+        "header": header,
+    }
+
+
+def _latest_mtime_for_paths(base: Path, rel_paths: Sequence[str]) -> Optional[float]:
+    latest: Optional[float] = None
+    for rel in rel_paths:
+        rel = rel.rstrip("/")
+        if not rel:
+            continue
+        candidate = base / rel
+        try:
+            mtime = candidate.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        if latest is None or mtime > latest:
+            latest = mtime
+    return latest
+
+
+def _format_activity(ts: Optional[float]) -> Tuple[str, Optional[str]]:
+    if ts is None:
+        return "", None
+    dt = datetime.fromtimestamp(ts).astimezone()
+    return dt.strftime("%Y-%m-%d %H:%M"), dt.isoformat(timespec="seconds")
+
+
+def _parse_iso_timestamp(value: str) -> Optional[float]:
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return dt.timestamp()
+
+
+def _resolve_ref_sha(repo_root: Path, ref: str) -> Optional[str]:
+    check = _run_git(
+        repo_root,
+        ["show-ref", "--verify", ref],
+        check=False,
+    )
+    if check.returncode != 0:
+        return None
+    rev = _run_git(
+        repo_root,
+        ["rev-parse", ref],
+        check=False,
+    )
+    if rev.returncode != 0:
+        return None
+    sha = rev.stdout.strip()
+    return sha or None
+
+
+def _commit_timestamp(path: Path, commit: str, cache: Dict[str, float]) -> Optional[float]:
+    if not commit or commit == "(initial)":
+        return None
+    if commit in cache:
+        return cache[commit]
+    result = subprocess.run(
+        ["git", "-C", str(path), "show", "-s", "--format=%ct", commit],
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        value = int(result.stdout.strip())
+    except ValueError:
+        return None
+    cache[commit] = float(value)
+    return cache[commit]
+
+
+def _prune_usage_remnants(context: RepoContext, name: str, path: Path) -> None:
+    usage = _load_usage(context.bucket)
+    if isinstance(usage, dict) and name in usage:
+        usage.pop(name, None)
+        _save_usage(context.bucket, usage)
+
+    cache = _load_unfinished_cache(context.bucket)
+    entries = cache.get("entries") if isinstance(cache, dict) else None
+    if isinstance(entries, dict) and str(path) in entries:
+        entries.pop(str(path), None)
+        _save_unfinished_cache(context.bucket, cache)
+
+
+def _collect_prune_candidates(
+    context: RepoContext,
+    *,
+    days: int,
+    main_branch: Optional[str],
+    verbose: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
+    rows = _list_for_repo(context.bucket.parent, context.repo_root, context.slug)
+    target_main = main_branch or _detect_default_main_branch(context.repo_root)
+    if not rows:
+        return [], [], target_main
+
+    usage = _load_usage(context.bucket)
+    now = time.time()
+    threshold_seconds = days * 86400
+    commit_ts_cache: Dict[str, float] = {}
+    candidates: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    cwd = Path.cwd().resolve()
+    origin_ref = f"refs/remotes/origin/{target_main}"
+    local_ref = f"refs/heads/{target_main}"
+    target_sha = _resolve_ref_sha(context.repo_root, origin_ref)
+    if target_sha is None:
+        target_sha = _resolve_ref_sha(context.repo_root, local_ref)
+
+    for row in rows:
+        path = Path(row["path"]).resolve()  # type: ignore[index]
+        name = row["name"]
+        branch = row["branch"]
+        head_full = row.get("head_full") or row.get("head") or ""
+
+        if not path.exists():
+            skipped.append({"name": name, "branch": branch, "reason": "missing-path"})
+            continue
+        if _is_relative_to(cwd, path):
+            skipped.append({"name": name, "branch": branch, "reason": "in-use"})
+            continue
+
+        status_flags = {flag for flag in (row.get("status", "") or "").split(",") if flag}
+        if any(flag.startswith("locked") for flag in status_flags):
+            skipped.append({"name": name, "branch": branch, "reason": "locked"})
+            continue
+
+        try:
+            status = _status_snapshot(path)
+        except CwError as exc:
+            skipped.append({"name": name, "branch": branch, "reason": f"status-error:{exc}"})
+            continue
+
+        if status["dirty"]:
+            skipped.append({"name": name, "branch": branch, "reason": "dirty"})
+            continue
+        if status["ahead"] > 0:
+            skipped.append({"name": name, "branch": branch, "reason": "ahead-of-upstream"})
+            continue
+
+        merge_target = target_sha
+        if merge_target is None:
+            skipped.append({"name": name, "branch": branch, "reason": "no-main-reference"})
+            continue
+
+        merge_status = _worktree_not_merged_to_main(path, target_main, merge_target)
+        if merge_status is None:
+            skipped.append({"name": name, "branch": branch, "reason": "merge-check-failed"})
+            continue
+        if merge_status is True:
+            skipped.append({"name": name, "branch": branch, "reason": f"not-merged-to-{target_main}"})
+            continue
+
+        timestamps: List[float] = []
+        usage_entry = usage.get(name) if isinstance(usage, dict) else None
+        if isinstance(usage_entry, dict):
+            last_used = usage_entry.get("last_used")
+            if isinstance(last_used, str):
+                parsed = _parse_iso_timestamp(last_used)
+                if parsed is not None:
+                    timestamps.append(parsed)
+        commit_ts = _commit_timestamp(path, head_full, commit_ts_cache)
+        if commit_ts is not None:
+            timestamps.append(commit_ts)
+        try:
+            timestamps.append(path.stat().st_mtime)
+        except FileNotFoundError:
+            pass
+
+        if not timestamps:
+            skipped.append({"name": name, "branch": branch, "reason": "no-activity"})
+            continue
+
+        last_activity = max(timestamps)
+        age_seconds = max(0.0, now - last_activity)
+        if age_seconds < threshold_seconds:
+            if verbose:
+                skipped.append(
+                    {
+                        "name": name,
+                        "branch": branch,
+                        "reason": f"recent:{age_seconds/86400:.1f}d",
+                    }
+                )
+            continue
+
+        display, iso_value = _format_activity(last_activity)
+        candidates.append(
+            {
+                "name": name,
+                "branch": branch,
+                "head": row["head"],
+                "head_full": head_full,
+                "path": str(path),
+                "last_activity": last_activity,
+                "last_activity_display": display,
+                "last_activity_iso": iso_value,
+                "age_days": age_seconds / 86400,
+            }
+        )
+
+    candidates.sort(key=lambda entry: entry["age_days"], reverse=True)
+    return candidates, skipped, target_main
 
 
 def _load_metadata(bucket: Path) -> Optional[Dict[str, Any]]:
@@ -1002,7 +1301,8 @@ def _list_for_repo(
             continue
         name = path.relative_to(bucket).as_posix()
         branch = record.get("branch", "")
-        head = _shorten_sha(record.get("head"))
+        head_full = record.get("head", "")
+        head = _shorten_sha(head_full)
         flags: List[str] = []
         if record.get("detached"):
             flags.append("detached")
@@ -1016,6 +1316,7 @@ def _list_for_repo(
                 "name": name,
                 "branch": branch,
                 "head": head,
+                "head_full": head_full,
                 "path": str(path),
                 "status": status,
             }
@@ -1048,28 +1349,13 @@ def _detect_default_main_branch(repo_root: Path) -> str:
     return "main"
 
 
-def _worktree_is_dirty(path: Path) -> bool:
-    res = subprocess.run(
-        ["git", "-C", str(path), "status", "--porcelain"],
-        text=True,
-        capture_output=True,
-    )
-    return bool(res.stdout.strip())
-
-
-def _worktree_not_merged_to_main(path: Path, main_branch: str) -> Optional[bool]:
+def _worktree_not_merged_to_main(path: Path, main_branch: str, origin_sha: Optional[str]) -> Optional[bool]:
     # Returns True if HEAD has commits not contained in origin/<main_branch>.
-    # Returns None if origin/<main_branch> is unavailable.
-    origin_ref = f"origin/{main_branch}"
-    have_origin = subprocess.run(
-        ["git", "-C", str(path), "show-ref", "--verify", f"refs/remotes/{origin_ref}"],
-        text=True,
-        capture_output=True,
-    ).returncode == 0
-    if not have_origin:
+    # Returns None when the origin reference is unavailable.
+    if origin_sha is None:
         return None
     check = subprocess.run(
-        ["git", "-C", str(path), "merge-base", "--is-ancestor", "HEAD", origin_ref],
+        ["git", "-C", str(path), "merge-base", "--is-ancestor", "HEAD", origin_sha],
         text=True,
         capture_output=True,
     )
@@ -1078,33 +1364,6 @@ def _worktree_not_merged_to_main(path: Path, main_branch: str) -> Optional[bool]
         return False
     if check.returncode == 1:
         return True
-    return None
-
-
-def _worktree_ahead_of_upstream(path: Path) -> Optional[bool]:
-    # Returns True if HEAD is ahead of its upstream; None when no upstream.
-    has_upstream = subprocess.run(
-        ["git", "-C", str(path), "rev-parse", "--abbrev-ref", "@{u}"],
-        text=True,
-        capture_output=True,
-    )
-    if has_upstream.returncode != 0:
-        return None
-    cnt = subprocess.run(
-        ["git", "-C", str(path), "rev-list", "--left-right", "--count", "@{u}...HEAD"],
-        text=True,
-        capture_output=True,
-    )
-    if cnt.returncode != 0 or not cnt.stdout.strip():
-        return None
-    left, right = cnt.stdout.strip().split()
-    try:
-        ahead = int(right)
-    except ValueError:
-        return None
-    return ahead > 0
-
-
 def _unfinished_for_repo(
     base_dir: Path,
     repo_root: Path,
@@ -1116,30 +1375,135 @@ def _unfinished_for_repo(
     if not rows:
         return []
     main = main_branch or _detect_default_main_branch(repo_root)
+    bucket = base_dir / slug
+    cache = _load_unfinished_cache(bucket)
+    entries = cache.setdefault("entries", {})
+    cache_dirty = False
+    active_keys: set[str] = set()
+    origin_ref = f"refs/remotes/origin/{main}"
+    origin_sha = _resolve_ref_sha(repo_root, origin_ref)
+    origin_key = origin_sha or ""
+    commit_ts_cache: Dict[str, float] = {}
     results: List[Dict[str, Any]] = []
     for row in rows:
         path = Path(row["path"])  # type: ignore[index]
-        reasons: List[str] = []
-        if _worktree_is_dirty(path):
-            reasons.append("dirty")
-        nm = _worktree_not_merged_to_main(path, main)
-        if nm is True:
-            reasons.append(f"not-merged-to-origin/{main}")
-        elif nm is None:
-            reasons.append("no-origin-main")
-        ao = _worktree_ahead_of_upstream(path)
-        if ao is True:
-            reasons.append("ahead-of-upstream")
-        if reasons:
-            results.append(
-                {
-                    "name": row["name"],
-                    "branch": row["branch"],
-                    "head": row["head"],
-                    "path": row["path"],
-                    "reasons": ",".join(reasons),
-                }
+        path_key = str(path)
+        active_keys.add(path_key)
+        status = _status_snapshot(path)
+        status_sig = hashlib.sha1(status["raw"].encode()).hexdigest()
+        head_full = row.get("head_full") or row.get("head") or ""
+        cache_entry = entries.get(path_key) if isinstance(entries, dict) else None
+        should_refresh = True
+        if cache_entry:
+            if (
+                cache_entry.get("status_sig") == status_sig
+                and cache_entry.get("origin_main") == origin_key
+                and cache_entry.get("head") == head_full
+            ):
+                should_refresh = False
+
+        nm_reason = ""
+        last_activity_ts: Optional[float] = None
+
+        if should_refresh:
+            nm_result = _worktree_not_merged_to_main(path, main, origin_sha)
+            if nm_result is True:
+                nm_reason = f"not-merged-to-origin/{main}"
+            elif nm_result is None and origin_sha is None:
+                nm_reason = "no-origin-main"
+            elif nm_result is None:
+                nm_reason = "no-origin-main"
+
+            dirty_mtime = (
+                _latest_mtime_for_paths(path, status["paths"]) if status["dirty"] else None
             )
+            candidates: List[float] = []
+            if dirty_mtime is not None:
+                candidates.append(dirty_mtime)
+            commit_ts = _commit_timestamp(path, head_full, commit_ts_cache)
+            if commit_ts is not None:
+                candidates.append(commit_ts)
+            if candidates:
+                last_activity_ts = max(candidates)
+            cache_entry = {
+                "status_sig": status_sig,
+                "origin_main": origin_key,
+                "nm_reason": nm_reason,
+                "last_activity": last_activity_ts,
+                "head": head_full,
+            }
+            _, iso_value = _format_activity(last_activity_ts)
+            cache_entry["last_activity_iso"] = iso_value
+            if isinstance(entries, dict):
+                entries[path_key] = cache_entry
+            cache_dirty = True
+        else:
+            nm_reason = cache_entry.get("nm_reason", "") if cache_entry else ""
+            last_activity_ts = cache_entry.get("last_activity") if cache_entry else None
+
+        reasons: List[str] = []
+        if status["dirty"]:
+            reasons.append("dirty")
+        if nm_reason:
+            reasons.append(nm_reason)
+        if status["ahead"] > 0:
+            reasons.append("ahead-of-upstream")
+        if not reasons:
+            continue
+
+        display, iso_string = _format_activity(last_activity_ts)
+        if cache_entry is not None:
+            prev_last = cache_entry.get("last_activity")
+            prev_iso = cache_entry.get("last_activity_iso")
+            prev_nm = cache_entry.get("nm_reason")
+            prev_sig = cache_entry.get("status_sig")
+            prev_origin = cache_entry.get("origin_main")
+            prev_head = cache_entry.get("head")
+            cache_entry["last_activity"] = last_activity_ts
+            cache_entry["last_activity_iso"] = iso_string
+            cache_entry["status_sig"] = status_sig
+            cache_entry["origin_main"] = origin_key
+            cache_entry["nm_reason"] = nm_reason
+            cache_entry["head"] = head_full
+            if (
+                prev_last != last_activity_ts
+                or prev_iso != iso_string
+                or prev_nm != nm_reason
+                or prev_sig != status_sig
+                or prev_origin != origin_key
+                or prev_head != head_full
+            ):
+                cache_dirty = True
+        results.append(
+            {
+                "name": row["name"],
+                "branch": row["branch"],
+                "head": row["head"],
+                "path": row["path"],
+                "reasons": ",".join(reasons),
+                "updated": display,
+                "updated_iso": iso_string,
+                "updated_epoch": last_activity_ts,
+            }
+        )
+
+    if isinstance(entries, dict):
+        stale = set(entries.keys()) - active_keys
+        if stale:
+            for key in stale:
+                entries.pop(key, None)
+            cache_dirty = True
+
+    if cache_dirty:
+        _save_unfinished_cache(bucket, cache)
+
+    results.sort(
+        key=lambda r: (
+            r["updated_epoch"] is None,
+            -r["updated_epoch"] if r["updated_epoch"] is not None else 0.0,
+            r["name"],
+        )
+    )
     return results
 
 
@@ -1185,13 +1549,14 @@ def _render_unfinished(rows: List[Dict[str, Any]], out: TextIO) -> None:
     if not rows:
         print("  (no unfinished worktrees)", file=out)
         return
-    header = ["NAME", "BRANCH", "HEAD", "PATH", "REASONS"]
+    header = ["NAME", "BRANCH", "HEAD", "UPDATED", "PATH", "REASONS"]
     table = [header]
     for row in rows:
         table.append([
             row["name"],
             row["branch"],
             row["head"],
+            row.get("updated", ""),
             row["path"],
             row["reasons"],
         ])
@@ -1202,14 +1567,15 @@ def _render_unfinished(rows: List[Dict[str, Any]], out: TextIO) -> None:
                 entry[0].ljust(widths[0]),
                 entry[1].ljust(widths[1]),
                 entry[2].ljust(widths[2]),
-                entry[3],
+                entry[3].ljust(widths[3]),
+                entry[4],
             ]
         )
         if idx == 0:
             print(line, file=out)
             print("-" * len(line), file=out)
         else:
-            suffix = f"  [{entry[4]}]" if entry[4] else ""
+            suffix = f"  [{entry[5]}]" if entry[5] else ""
             print(f"{line}{suffix}", file=out)
 
 
@@ -1236,7 +1602,9 @@ def cmd_unfinished(args: argparse.Namespace) -> None:
             print(f"Root: {_pretty_path(repo_root)}", file=out)
             printable = []
             for r in rows:
-                printable.append({**r, "path": _pretty_path(Path(r["path"]))})
+                item = dict(r)
+                item["path"] = _pretty_path(Path(r["path"]))
+                printable.append(item)
             _render_unfinished(printable, out)
             print(file=out)
 
@@ -1272,6 +1640,105 @@ def cmd_unfinished(args: argparse.Namespace) -> None:
         if args.json:
             print(json.dumps(payload, indent=2), file=out)
 
+
+def _context_from_metadata(base_dir: Path, bucket: Path, meta: Dict[str, Any]) -> RepoContext:
+    repo_root = Path(meta["repo_root"]).resolve()
+    slug = meta.get("slug", bucket.name)
+    remote = meta.get("remote")
+    return RepoContext(repo_root=repo_root, slug=slug, remote=remote, bucket=bucket)
+
+
+def _remove_worktree(context: RepoContext, path: Path, *, force: bool = False) -> None:
+    args = ["worktree", "remove"]
+    if force:
+        args.append("--force")
+    args.append(str(path))
+    _run_git(context.repo_root, args)
+
+
+def cmd_prune_stale(args: argparse.Namespace) -> None:
+    base_dir = _resolve_base_dir(args.base_dir)
+    if args.days <= 0:
+        raise CwError("--days must be a positive integer")
+
+    any_candidates = False
+    removed_count = 0
+    processed = False
+
+    def _handle_context(context: RepoContext) -> None:
+        nonlocal any_candidates, removed_count, processed
+        processed = True
+        repo_label = _friendly_repo_name(context.repo_root, context.remote)
+        candidates, skipped, target_main = _collect_prune_candidates(
+            context,
+            days=args.days,
+            main_branch=args.main,
+            verbose=args.verbose,
+        )
+        if not candidates:
+            if args.verbose and skipped:
+                print(f"Repo: {repo_label} – no eligible stale worktrees (target main '{target_main}')")
+                for entry in skipped:
+                    print(
+                        f"  skip {entry['name']} ({entry['branch']}): {entry['reason']}"
+                    )
+            else:
+                print(
+                    f"Repo: {repo_label} – no stale worktrees beyond {args.days} days."
+                )
+            return
+
+        any_candidates = True
+        print(f"Repo: {repo_label} – pruning candidates (target main '{target_main}')")
+        for candidate in candidates:
+            path = Path(candidate["path"])
+            display = candidate["last_activity_display"] or "unknown"
+            age_days = candidate["age_days"]
+            summary = (
+                f"  {candidate['name']} ({candidate['branch']}) last active {display}"
+                f" · {age_days:.1f}d old"
+            )
+            if args.yes:
+                try:
+                    _remove_worktree(context, path, force=args.force)
+                    _prune_usage_remnants(context, candidate["name"], path)
+                    removed_count += 1
+                    print(f"{summary} → removed")
+                except CwError as exc:
+                    print(f"{summary} → failed: {exc}")
+            else:
+                print(f"{summary} → would remove")
+        if args.verbose and skipped:
+            print("  Skipped worktrees:")
+            for entry in skipped:
+                print(
+                    f"    {entry['name']} ({entry['branch']}): {entry['reason']}"
+                )
+
+    if args.all:
+        if base_dir.exists():
+            for child in sorted(base_dir.iterdir()):
+                if not child.is_dir():
+                    continue
+                meta = _load_metadata(child)
+                if not meta:
+                    continue
+                context = _context_from_metadata(base_dir, child, meta)
+                if not context.repo_root.exists():
+                    continue
+                _handle_context(context)
+    else:
+        context = _repo_context(base_dir, args.repo)
+        _handle_context(context)
+
+    if not processed:
+        print("No repositories found to prune.")
+    elif not any_candidates and not args.verbose:
+        print(f"Nothing to prune older than {args.days} days.")
+    elif not args.yes and any_candidates:
+        print("Dry run complete. Re-run with --yes to delete these worktrees.")
+    elif args.yes:
+        print(f"Removed {removed_count} worktree(s).")
 
 def _render_table(rows: List[Dict[str, Any]]) -> None:
     if not rows:
@@ -1941,6 +2408,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print directly to stdout without launching the pager.",
     )
     unfinished_all.set_defaults(func=cmd_unfinished, all=True)
+
+    prune = subparsers.add_parser(
+        "prune-stale",
+        help="Remove inactive worktrees older than N days (dry-run by default).",
+    )
+    add_common_options(prune)
+    prune.add_argument(
+        "--days",
+        type=int,
+        default=30,
+        help="Minimum age in days before pruning (default: 30).",
+    )
+    prune.add_argument(
+        "--yes",
+        action="store_true",
+        help="Actually remove stale worktrees (dry-run otherwise).",
+    )
+    prune.add_argument(
+        "--all",
+        action="store_true",
+        help="Scan every repo bucket under the base directory.",
+    )
+    prune.add_argument(
+        "--main",
+        help="Override default main branch name (e.g., 'main' or 'master').",
+    )
+    prune.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Show skip reasons and detailed output.",
+    )
+    prune.add_argument(
+        "--force",
+        action="store_true",
+        help="Pass --force to 'git worktree remove'.",
+    )
+    prune.set_defaults(func=cmd_prune_stale)
 
     # auto-commit-push (acp): launch Codex with a prepared prompt to review,
     # commit, rebase/pull main, and push to origin/<target>.

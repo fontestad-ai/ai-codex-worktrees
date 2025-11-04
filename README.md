@@ -41,7 +41,19 @@ always be located by the wrapper, especially if you relocate the directory.
 | `cw edit <name>` | Open the worktree in your preferred editor. | `CW_EDITOR_CMD` overrides detection |
 | `cw list` | Show managed worktrees for the current repo. | `--all`, `--json` |
 | `cw unfinished` | Audit dirty/ahead/unmerged worktrees. | `--all`, `--json`, `--no-pager` |
+| `cw prune-stale` | Remove worktrees inactive for N days (dry-run first). | `--days`, `--all`, `--yes`, `--verbose` |
 | `cw auto-commit-push <name>` | Launch Codex with a scripted “review → commit → sync → push” prompt. | `--target`, `--cmd`, `--feed` |
+
+## Auto-commit-push flow
+
+`cw auto-commit-push` prepares a Codex prompt that follows the safest fast-forward-only flow for Codetrees:
+
+- Stage everything you intend to commit and craft a Conventional Commits message that explains the "why".
+- Fetch and rebase against `origin/<target>` (defaults to `origin/main`) so the worktree stays aligned with Codetrees' mainline before you attempt to merge.
+- If you are already on the target branch, the prompt sticks to `git pull --rebase` and a fast-forward push. Otherwise it checks out the target branch, fast-forward merges your feature, and pushes without ever rewriting history.
+- Force pushes are explicitly disallowed; the prompt tells Codex to stop and ask instead, which mirrors how we work with Codetrees.
+
+Because `cw` automatically fast-forward pulls `main` when the repo is clean, the prompt's `git fetch` / `git pull --ff-only` steps succeed without extra setup.
 
 All commands accept `--repo /path/to/repo` when you need to operate outside the
 current Git repository.
@@ -51,13 +63,38 @@ current Git repository.
 The `unfinished` report highlights worktrees that still need attention (dirty
 files, not merged to the main branch, or ahead of upstream). By default the
 output now streams through `more -S`, giving you a pager with horizontal
-scrolling that mirrors the manual `cw unfinished | more -S` workflow.
+scrolling that mirrors the manual `cw unfinished | more -S` workflow. Each row
+now includes an **Updated** timestamp sourced from the newest dirty file or
+commit so you can triage the oldest work first. Results are sorted by that
+timestamp and cached per repository, making repeated runs (and shell
+completion) fast even in large repositories.
 
 - Use `cw unfinished --no-pager` if you prefer raw stdout.
 - Set `CW_UNFINISHED_PAGER` to change or disable the pager entirely; assign an
   empty string to switch it off globally, or another command such as
   `less -FRX`.
 - JSON output always bypasses the pager for easy automation.
+- JSON now exposes `updated_epoch` and `updated_iso` if you want to post-process
+  the timing information programmatically.
+
+## Automated cleanup
+
+Run `cw prune-stale` to clear out inactive worktrees. The command defaults to a
+dry run so you can see what would be deleted; pass `--yes` to apply. By default
+it looks for worktrees whose last activity (commit, usage, or filesystem touch)
+is older than 30 days and that are clean, fully merged into `origin/main`, and
+not ahead of their upstream.
+
+For periodic cleanup across every managed repository, add a cron entry that
+calls the wrapper directly. Example for a weekly sweep every Sunday at 03:30:
+
+```
+30 3 * * 0 /usr/bin/env zsh -lc 'source /path/to/codex-worktrees/cw.sh && cw prune-stale --all --yes --days 30'
+```
+
+Adjust the schedule, shell path, and base directory as needed. The cron job will
+skip any worktree that is dirty, ahead of upstream, locked, or not yet merged
+into the target main branch, so it remains safe to run unattended.
 
 ## Shell integration details
 - The wrapper sets up a `cw` shell function, resolves `cw.py`, and passes all
@@ -109,4 +146,3 @@ wrapper and the Python helper.
 Pull requests are welcome. The repo is intentionally lightweight—run
 `python -m compileall cw.py` or your editor's linting to check for regressions,
 and prefer small, focused changes so worktree migrations remain seamless.
-

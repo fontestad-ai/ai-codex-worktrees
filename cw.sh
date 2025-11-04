@@ -98,7 +98,7 @@ if [ -n "${ZSH_VERSION:-}" ] && command -v compdef >/dev/null 2>&1; then
         names=("${(@f)$("$CW_PYTHON_BIN" "$CW_PYTHON_IMPL" names 2>/dev/null)}")
         compadd -a names
         local -a subcommands
-        subcommands=(auto open up run exec unfinished unfinished-all edit cursor create remove rm list list-all path launch codex cd auto-commit-push acp config help)
+        subcommands=(auto open up run exec unfinished unfinished-all prune-stale edit cursor create remove rm list list-all path launch codex cd auto-commit-push acp config help)
         _describe 'command' subcommands
         ;;
       args)
@@ -119,6 +119,9 @@ if [ -n "${ZSH_VERSION:-}" ] && command -v compdef >/dev/null 2>&1; then
             ;;
           unfinished|unfinished-all)
             compadd -- --all --json --repo --base --main --fetch
+            ;;
+          prune-stale)
+            compadd -- --days --yes --all --main --verbose --force --repo --base
             ;;
           create)
             compadd -- --branch --start --force --no-track --repo --base
