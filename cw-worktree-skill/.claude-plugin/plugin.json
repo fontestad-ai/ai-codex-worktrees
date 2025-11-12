@@ -1,0 +1,98 @@
+{
+  "name": "cw-worktree-skill",
+  "version": "1.0.0",
+  "description": "Comprehensive skill and plugin for managing git worktrees using the cw (Codex Worktree) helper tool",
+  "author": "Claude Code Skill System",
+  "repository": "https://github.com/yourusername/ai-codex-worktrees",
+  "license": "Apache-2.0",
+  "keywords": [
+    "worktree",
+    "git",
+    "workflow",
+    "automation",
+    "productivity",
+    "codex",
+    "claude-code"
+  ],
+  "dependencies": {
+    "python": ">=3.9",
+    "git": ">=2.15",
+    "jq": ">=1.6"
+  },
+  "optionalDependencies": {
+    "black": ">=22.0",
+    "prettier": ">=2.0",
+    "ruff": ">=0.1",
+    "biome": ">=1.0"
+  },
+  "skills": [
+    {
+      "name": "cw-worktree-skill",
+      "path": "SKILL.md",
+      "description": "Master skill for cw worktree management"
+    }
+  ],
+  "commands": {
+    "cw-create": {
+      "path": "commands/cw-create.md",
+      "description": "Create new worktree with guided setup"
+    },
+    "cw-status": {
+      "path": "commands/cw-status.md",
+      "description": "Comprehensive worktree status report"
+    },
+    "cw-cleanup": {
+      "path": "commands/cw-cleanup.md",
+      "description": "Interactive cleanup assistant"
+    },
+    "cw-migrate": {
+      "path": "commands/cw-migrate.md",
+      "description": "Migrate project to cw workflow"
+    },
+    "cw-workflow": {
+      "path": "commands/cw-workflow.md",
+      "description": "Optimize worktree workflow"
+    }
+  },
+  "hooks": {
+    "PreToolUse": {
+      "path": "hooks/pre-tool-use-cw-validator.py",
+      "description": "Validate cw operations before execution",
+      "async": false
+    },
+    "PostToolUse": {
+      "path": "hooks/post-tool-use-auto-format.sh",
+      "description": "Auto-format code after edits",
+      "async": true
+    },
+    "SessionStart": {
+      "path": "hooks/session-start-cw-context.sh",
+      "description": "Load worktree context on session start",
+      "async": true
+    },
+    "SessionEnd": {
+      "path": "hooks/session-end-cw-summary.sh",
+      "description": "Generate session summary",
+      "async": true
+    }
+  },
+  "scripts": {
+    "analyze": {
+      "path": "scripts/cw-analyze.py",
+      "description": "Analyze worktree usage patterns"
+    },
+    "health-check": {
+      "path": "scripts/cw-health-check.sh",
+      "description": "Quick health assessment"
+    }
+  },
+  "configuration": {
+    "recommendedSettings": {
+      "CW_BASE_DIR": "${HOME}/worktrees",
+      "CW_BRANCH_PREFIX": "codex/",
+      "CW_COPY_ENV": "1",
+      "CW_LINK_NODE_MODULES": "1",
+      "CW_UNFINISHED_PAGER": "more -S"
+    }
+  }
+}
